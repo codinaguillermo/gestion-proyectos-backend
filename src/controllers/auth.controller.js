@@ -1,11 +1,11 @@
-const { Usuario, Escuela } = require('../models');
+const { Usuario, Escuela, Rol } = require('../models');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 
 /**
- * Propósito: Registrar una solicitud de nueva cuenta por parte de un alumno o docente, insertando el registro en estado inactivo, marcado como pendiente de revisión, y capturando datos académicos si corresponde. Asigna automáticamente la única escuela del sistema.
- * Quién la llama: Invocada por POST /api/auth/solicitar-cuenta desde la vista de solicitud en el Frontend.
- * Qué datos retorna: Objeto JSON con el mensaje de confirmación de solicitud procesada o el detalle del error de validación (ej. email duplicado o rol inválido).
+ * Propósito: Registrar una solicitud de nueva cuenta validando dinámicamente contra la tabla de roles que el rol solicitado exista y no corresponda a ADMIN (id: 1). Inserta el registro en estado inactivo y pendiente de revisión, capturando datos académicos si corresponde al perfil de alumno (rol_id: 3), y asigna automáticamente la única escuela del sistema.
+ * Quién la llama: Invocada por POST /api/auth/solicitar-cuenta desde la vista de solicitud en el Frontend (SolicitudCuentaView.vue).
+ * Qué datos retorna: Objeto JSON con el mensaje de confirmación de solicitud procesada (HTTP 201) o el detalle del error de validación/servidor (HTTP 400/500).
  */
 const solicitarCuenta = async (req, res) => {
     try {
@@ -30,8 +30,13 @@ const solicitarCuenta = async (req, res) => {
         }
 
         const rolNum = Number(rol_id);
-        if (rolNum !== 2 && rolNum !== 3) {
+        if (rolNum === 1) {
             return res.status(400).json({ error: 'Rol inválido', mensaje: 'El tipo de cuenta solicitado no es válido para autogestión.' });
+        }
+
+        const rolValido = await Rol.findByPk(rolNum);
+        if (!rolValido) {
+            return res.status(400).json({ error: 'Rol inválido', mensaje: 'El tipo de cuenta solicitado no existe en el sistema.' });
         }
 
         if (rolNum === 3) {
@@ -77,7 +82,7 @@ const solicitarCuenta = async (req, res) => {
 };
 
 /**
- * Propósito: Autenticar las credenciales del usuario, verificar si su cuenta está habilitada, generar el token JWT firmado y proveer los datos de sesión junto al contador en tiempo real de solicitudes pendientes si quien ingresa es personal administrativo o docente.
+ * Propósito: Autenticar las credenciales del usuario, verificar si su cuenta está habilitada, generar el token JWT firmado y proveer los datos de sesión junto al contador en tiempo real de solicitudes pendientes si quien ingresa es personal administrativo (1), docente (2) o auxiliar docente (4).
  * Quién la llama: Invocada por POST /api/auth/login desde el formulario de acceso del Frontend.
  * Qué datos retorna: Objeto JSON con el mensaje de éxito, el string del token JWT y el sub-objeto 'usuario' enriquecido para Pinia (incluye rol, avatar, mensajes sin leer, solicitudes pendientes y la primera escuela del sistema).
  */
@@ -112,7 +117,7 @@ const login = async (req, res) => {
         const escuelaUnica = await Escuela.findOne();
 
         let solicitudesPendientes = 0;
-        if (usuario.rol_id === 1 || usuario.rol_id === 2) {
+        if (usuario.rol_id === 1 || usuario.rol_id === 2 || usuario.rol_id === 4) {
             solicitudesPendientes = await Usuario.count({
                 where: { pendiente: true }
             });

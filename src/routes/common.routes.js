@@ -15,7 +15,7 @@ router.get('/prioridades-us', verificarToken, commonCtrl.getPrioridadesUS);
 router.get('/estados-us', verificarToken, commonCtrl.getEstadosUS);
 
 router.get('/escuelas', verificarToken, commonCtrl.listarEscuelas);
-router.get('/roles', verificarToken, commonCtrl.listarRoles);
+router.get('/roles', commonCtrl.listarRoles);
 
 // Para el combo de especialidades en el modal de alumnos
 router.get('/especialidades', commonCtrl.listarEspecialidades);

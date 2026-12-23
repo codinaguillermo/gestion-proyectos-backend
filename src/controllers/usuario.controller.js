@@ -65,9 +65,9 @@ const crearUsuario = async (req, res) => {
 };
 
 /**
- * Propósito: Actualizar perfil de usuario, incluyendo lógica de permisos, cambio de password y subida de avatar.
- * Quién la llama: Invocada por PUT /api/usuarios/:id desde usuario.routes.js (pasa por Multer y AuthMiddleware).
- * Retorna: Objeto JSON con mensaje de éxito o error 403/404/500.
+ * Propósito: Actualizar perfil de usuario gestionando lógica de permisos (los alumnos solo editan su propio perfil y únicamente un ADMIN puede asignar el rol ADMIN), cambio de contraseña y subida de avatar.
+ * A quién alimenta (quién la llama): Invocada por PUT /api/usuarios/:id desde usuario.routes.js (pasa por Multer y AuthMiddleware).
+ * Qué datos retorna: Objeto JSON con mensaje de éxito y nombre de archivo de avatar (HTTP 200), o error de permisos/validación/servidor (HTTP 403/404/500).
  */
 const actualizarUsuario = async (req, res) => {
     const t = await sequelize.transaction();
@@ -78,11 +78,21 @@ const actualizarUsuario = async (req, res) => {
 
         // Validación de permisos: Alumnos solo editan su propio perfil
         if (Number(usuarioLogueado.rol_id) === 3 && Number(usuarioLogueado.id) !== Number(id)) {
+            await t.rollback();
             return res.status(403).json({ mensaje: "No tienes permiso para editar otros perfiles" });
         }
 
+        // Validación de permisos: Solo un ADMIN (rol_id: 1) puede asignar el rol ADMIN
+        if (Number(rol_id) === 1 && Number(usuarioLogueado.rol_id) !== 1) {
+            await t.rollback();
+            return res.status(403).json({ mensaje: "Solo un administrador puede asignar el rol ADMIN." });
+        }
+
         const usuario = await Usuario.findByPk(id);
-        if (!usuario) return res.status(404).json({ mensaje: "Usuario no encontrado" });
+        if (!usuario) {
+            await t.rollback();
+            return res.status(404).json({ mensaje: "Usuario no encontrado" });
+        }
 
         const finalRol = rol_id || usuario.rol_id;
         let datosAActualizar = { nombre, apellido, email, telefono };
@@ -98,7 +108,7 @@ const actualizarUsuario = async (req, res) => {
             datosAActualizar.especialidad_id = 1; // <--- RESETEAR SI DEJA DE SER ALUMNO
         }
 
-        // Solo Admin/Docente cambia roles y estado activo
+        // Solo Admin/Docente/Auxiliar cambia roles y estado activo
         if (Number(usuarioLogueado.rol_id) !== 3) {
             datosAActualizar.rol_id = rol_id;
             datosAActualizar.activo = activo;
