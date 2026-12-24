@@ -3,17 +3,44 @@ const { Op } = require('sequelize');
 const { enviarCorreoAprobacion } = require('../services/email.service');
 
 /**
- * Propósito: Crear un nuevo usuario gestionando transacciones para la relación con escuelas y reglas por rol.
+ * Propósito: Normalizar un campo de texto opcional convirtiendo cadenas vacías o solo espacios en `null` para evitar colisiones en índices UNIQUE (como `dni`) y mantener limpia la base de datos.
+ * Quién la llama: Funciones `crearUsuario` y `actualizarUsuario` de este controlador.
+ * Qué datos retorna: String recortado o `null` si viene vacío.
+ */
+const limpiarOpcional = (valor) => {
+    if (valor === undefined || valor === null) return null;
+    const limpio = String(valor).trim();
+    return limpio === '' ? null : limpio;
+};
+
+/**
+ * Propósito: Crear un nuevo usuario gestionando transacciones para la relación con escuelas, campos de DNI/tutor y reglas por rol.
  * Quién la llama: Invocada por POST /api/usuarios desde usuario.routes.js.
  * Retorna: Objeto JSON con el nuevo usuario o error 400/500.
  */
 const crearUsuario = async (req, res) => {
     const t = await sequelize.transaction();
     try {
-        const { nombre, apellido, email, password, rol_id, curso, division, telefono, especialidad_id } = req.body;
+        const {
+            nombre,
+            apellido,
+            dni,
+            email,
+            password,
+            rol_id,
+            curso,
+            division,
+            telefono,
+            especialidad_id,
+            apellido_tutor,
+            nombre_tutor,
+            telefono_tutor,
+            email_tutor
+        } = req.body;
         let { escuelas_ids } = req.body;
 
         if (!nombre || !apellido || !email || !password || !rol_id) {
+            await t.rollback();
             return res.status(400).json({ error: 'Faltan datos obligatorios' });
         }
 
@@ -30,6 +57,7 @@ const crearUsuario = async (req, res) => {
         // Regla de Alumnos (Rol 3)
         if (Number(rol_id) === 3) {
             if (!curso || !division) {
+                await t.rollback();
                 return res.status(400).json({ error: 'Curso y división son obligatorios para alumnos.' });
             }
         }
@@ -40,16 +68,32 @@ const crearUsuario = async (req, res) => {
             return res.status(400).json({ error: 'El email ya está registrado' });
         }
 
+        const dniLimpio = limpiarOpcional(dni);
+        if (dniLimpio) {
+            const existeDni = await Usuario.findOne({ where: { dni: dniLimpio } });
+            if (existeDni) {
+                await t.rollback();
+                return res.status(400).json({ error: 'El DNI ya está registrado en otro usuario.' });
+            }
+        }
+
+        const esAlumno = Number(rol_id) === 3;
+
         const nuevoUsuario = await Usuario.create({
             nombre,
             apellido,
+            dni: dniLimpio,
             email,
             password_hash: password,
             rol_id,
-            especialidad_id: Number(rol_id) === 3 ? (especialidad_id || 1) : 1,
-            curso: Number(rol_id) === 3 ? curso : null,
-            division: Number(rol_id) === 3 ? division : null,
-            telefono
+            especialidad_id: esAlumno ? (especialidad_id || 1) : 1,
+            curso: esAlumno ? curso : null,
+            division: esAlumno ? division : null,
+            telefono,
+            apellido_tutor: esAlumno ? limpiarOpcional(apellido_tutor) : null,
+            nombre_tutor: esAlumno ? limpiarOpcional(nombre_tutor) : null,
+            telefono_tutor: esAlumno ? limpiarOpcional(telefono_tutor) : null,
+            email_tutor: esAlumno ? limpiarOpcional(email_tutor) : null
         }, { transaction: t });
 
         await nuevoUsuario.setEscuelas(escuelas_ids, { transaction: t });
@@ -60,32 +104,47 @@ const crearUsuario = async (req, res) => {
     } catch (error) {
         if (t) await t.rollback();
         console.error(error);
+        if (error.name === 'SequelizeUniqueConstraintError') {
+            return res.status(400).json({ error: 'El email o DNI ingresado ya pertenece a otro usuario.' });
+        }
         return res.status(500).json({ error: 'Error al crear usuario' });
     }
 };
 
 /**
- * Propósito: Actualizar perfil de usuario gestionando lógica de permisos (los alumnos solo editan su propio perfil y únicamente un ADMIN puede asignar el rol ADMIN), cambio de contraseña y subida de avatar.
+ * Propósito: Actualizar perfil de usuario gestionando lógica de permisos (alumnos solo editan su perfil sin cambiar rol/DNI/tutor; auxiliares docentes editan datos de alumnos y tutores pero no cambian roles; solo ADMIN puede asignar rol ADMIN), cambio de contraseña y subida de avatar.
  * A quién alimenta (quién la llama): Invocada por PUT /api/usuarios/:id desde usuario.routes.js (pasa por Multer y AuthMiddleware).
- * Qué datos retorna: Objeto JSON con mensaje de éxito y nombre de archivo de avatar (HTTP 200), o error de permisos/validación/servidor (HTTP 403/404/500).
+ * Qué datos retorna: Objeto JSON con mensaje de éxito y nombre de archivo de avatar (HTTP 200), o error de permisos/validación/servidor (HTTP 400/403/404/500).
  */
 const actualizarUsuario = async (req, res) => {
     const t = await sequelize.transaction();
     try {
-        const usuarioLogueado = req.usuario; 
-        const { id } = req.params; 
-        const { nombre, apellido, email, password, rol_id, curso, division, telefono, activo, escuelas_ids , especialidad_id} = req.body;
+        const usuarioLogueado = req.usuario;
+        const rolLogueado = Number(usuarioLogueado.rol_id);
+        const { id } = req.params;
+        const {
+            nombre,
+            apellido,
+            dni,
+            email,
+            password,
+            rol_id,
+            curso,
+            division,
+            telefono,
+            activo,
+            escuelas_ids,
+            especialidad_id,
+            apellido_tutor,
+            nombre_tutor,
+            telefono_tutor,
+            email_tutor
+        } = req.body;
 
         // Validación de permisos: Alumnos solo editan su propio perfil
-        if (Number(usuarioLogueado.rol_id) === 3 && Number(usuarioLogueado.id) !== Number(id)) {
+        if (rolLogueado === 3 && Number(usuarioLogueado.id) !== Number(id)) {
             await t.rollback();
             return res.status(403).json({ mensaje: "No tienes permiso para editar otros perfiles" });
-        }
-
-        // Validación de permisos: Solo un ADMIN (rol_id: 1) puede asignar el rol ADMIN
-        if (Number(rol_id) === 1 && Number(usuarioLogueado.rol_id) !== 1) {
-            await t.rollback();
-            return res.status(403).json({ mensaje: "Solo un administrador puede asignar el rol ADMIN." });
         }
 
         const usuario = await Usuario.findByPk(id);
@@ -94,11 +153,21 @@ const actualizarUsuario = async (req, res) => {
             return res.status(404).json({ mensaje: "Usuario no encontrado" });
         }
 
-        const finalRol = rol_id || usuario.rol_id;
+        const esAdminODocente = rolLogueado === 1 || rolLogueado === 2;
+        const esPersonalAcademico = rolLogueado === 1 || rolLogueado === 2 || rolLogueado === 4;
+
+        // Validación de permisos: Solo un ADMIN (rol_id: 1) puede asignar el rol ADMIN
+        if (esAdminODocente && Number(rol_id) === 1 && rolLogueado !== 1 && Number(usuario.rol_id) !== 1) {
+            await t.rollback();
+            return res.status(403).json({ mensaje: "Solo un administrador puede asignar el rol ADMIN." });
+        }
+
+        // Auxiliar Docente (4) y Alumno (3) nunca pueden modificar el rol_id
+        const finalRol = esAdminODocente && rol_id ? Number(rol_id) : Number(usuario.rol_id);
         let datosAActualizar = { nombre, apellido, email, telefono };
 
         // Mantenemos lógica de Curso/División según rol
-        if (Number(finalRol) === 3) {
+        if (finalRol === 3) {
             datosAActualizar.curso = curso;
             datosAActualizar.division = division;
             datosAActualizar.especialidad_id = especialidad_id || 1;
@@ -108,10 +177,25 @@ const actualizarUsuario = async (req, res) => {
             datosAActualizar.especialidad_id = 1; // <--- RESETEAR SI DEJA DE SER ALUMNO
         }
 
-        // Solo Admin/Docente/Auxiliar cambia roles y estado activo
-        if (Number(usuarioLogueado.rol_id) !== 3) {
-            datosAActualizar.rol_id = rol_id;
-            datosAActualizar.activo = activo;
+        // Solo Admin y Docente pueden cambiar rol_id y estado activo
+        if (esAdminODocente) {
+            datosAActualizar.rol_id = finalRol;
+            if (activo !== undefined) {
+                datosAActualizar.activo = activo;
+            }
+        }
+
+        // Solo Personal Académico (Admin: 1, Docente: 2, Auxiliar Docente: 4) puede editar DNI y datos del tutor
+        if (esPersonalAcademico) {
+            if (dni !== undefined) {
+                datosAActualizar.dni = limpiarOpcional(dni);
+            }
+            if (finalRol === 3) {
+                if (apellido_tutor !== undefined) datosAActualizar.apellido_tutor = limpiarOpcional(apellido_tutor);
+                if (nombre_tutor !== undefined) datosAActualizar.nombre_tutor = limpiarOpcional(nombre_tutor);
+                if (telefono_tutor !== undefined) datosAActualizar.telefono_tutor = limpiarOpcional(telefono_tutor);
+                if (email_tutor !== undefined) datosAActualizar.email_tutor = limpiarOpcional(email_tutor);
+            }
         }
 
         // Manejo de Password: el hook del modelo hashea si cambia
@@ -120,7 +204,6 @@ const actualizarUsuario = async (req, res) => {
         }
 
         // --- NUEVA LÓGICA DE AVATAR ---
-        // Si Multer subió un archivo, lo asignamos antes de guardar
         if (req.file) {
             datosAActualizar.avatar = req.file.filename;
         }
@@ -134,20 +217,23 @@ const actualizarUsuario = async (req, res) => {
         }
 
         await t.commit();
-        return res.json({ 
+        return res.json({
             mensaje: "Usuario actualizado correctamente",
-            avatar: usuario.avatar // Enviamos el nombre del archivo para feedback del front
+            avatar: usuario.avatar
         });
 
     } catch (error) {
         if (t) await t.rollback();
         console.error(error);
+        if (error.name === 'SequelizeUniqueConstraintError') {
+            return res.status(400).json({ mensaje: "El email o DNI ingresado ya pertenece a otro usuario." });
+        }
         return res.status(500).json({ mensaje: "Error al actualizar usuario" });
     }
 };
 
 /**
- * Propósito: Obtener un perfil completo con sus relaciones (Escuelas, Rol) y el campo avatar.
+ * Propósito: Obtener un perfil completo con sus relaciones (Escuelas, Rol), avatar, DNI y datos del tutor.
  * Quién la llama: Invocada por GET /api/usuarios/:id desde usuario.routes.js.
  * Retorna: Objeto JSON del usuario o error 404.
  */
@@ -155,11 +241,14 @@ const obtenerUsuarioPorId = async (req, res) => {
     try {
         const { id } = req.params;
         const usuario = await Usuario.findByPk(id, {
-            // Agregamos 'avatar' a los atributos recuperados
-            attributes: ['id', 'nombre', 'apellido', 'email', 'rol_id', 'curso', 'division', 'telefono', 'activo', 'avatar', 'especialidad_id'],
+            attributes: [
+                'id', 'nombre', 'apellido', 'dni', 'email', 'rol_id',
+                'curso', 'division', 'telefono', 'activo', 'avatar', 'especialidad_id',
+                'apellido_tutor', 'nombre_tutor', 'telefono_tutor', 'email_tutor'
+            ],
             include: [
-                { 
-                    model: Escuela, 
+                {
+                    model: Escuela,
                     as: 'escuelas',
                     attributes: ['id', 'nombre_corto', 'nombre_largo'],
                     through: { attributes: [] }
@@ -185,8 +274,8 @@ const obtenerUsuarioPorId = async (req, res) => {
  * Retorna: Array de objetos con datos abreviados de los proyectos.
  */
 const obtenerListadoProyectosUsuario = async (req, res) => {
-    res.set('Cache-Control', 'no-store'); 
-    
+    res.set('Cache-Control', 'no-store');
+
     console.log("-----------------------------------------");
     console.log("PETICIÓN RECIBIDA PARA ID:", req.params.id);
     try {
@@ -195,22 +284,20 @@ const obtenerListadoProyectosUsuario = async (req, res) => {
         const proyectos = await Proyecto.findAll({
             include: [{
                 model: Usuario,
-                as: 'integrantes', 
-                where: { id: id }, 
-                attributes: [],    
-                through: { attributes: [] } 
+                as: 'integrantes',
+                where: { id: id },
+                attributes: [],
+                through: { attributes: [] }
             }, {
                 model: Escuela,
-                as: 'escuela', // Forzamos el alias para asegurar el mapeo
+                as: 'escuela',
                 attributes: ['nombre_corto']
             }]
         });
 
-        // Mapeo corregido: usamos el alias 'escuela' definido arriba
         const respuesta = proyectos.map(p => ({
             id: p.id,
             nombre: p.nombre,
-            // Si el include funcionó, p.escuela DEBE existir.
             escuela: p.escuela ? p.escuela.nombre_corto : 'Error de asociación'
         }));
 
@@ -223,8 +310,8 @@ const obtenerListadoProyectosUsuario = async (req, res) => {
 };
 
 /**
- * Propósito: Listar usuarios con filtros avanzados de búsqueda. Se eliminó el filtro estricto por escuela para permitir búsquedas globales en el sistema, ya que GEPRES operará para una sola escuela.
- * A quién alimenta (quién la llama): Invocada por GET /api/usuarios desde usuario.routes.js (ej: al buscar miembros en ProyectoConfigView.vue).
+ * Propósito: Listar usuarios con filtros avanzados de búsqueda (Nombre, Apellido, Email y DNI), incluyendo datos de tutor para alimentar el modal de edición.
+ * A quién alimenta (quién la llama): Invocada por GET /api/usuarios desde usuario.routes.js (ej: usuariosView.vue y ProyectoConfigView.vue).
  * Qué datos retorna: Array de objetos de usuarios ordenados alfabéticamente por apellido.
  */
 const listarUsuarios = async (req, res) => {
@@ -232,13 +319,14 @@ const listarUsuarios = async (req, res) => {
         const { q, curso, division } = req.query;
         let filtro = {};
 
-        // Filtro por términos de búsqueda (Nombre, Apellido, Email)
+        // Filtro por términos de búsqueda (Nombre, Apellido, Email, DNI)
         if (q) {
             const searchTerms = q.trim();
             filtro[Op.or] = [
                 { nombre: { [Op.substring]: searchTerms } },
                 { apellido: { [Op.substring]: searchTerms } },
                 { email: { [Op.substring]: searchTerms } },
+                { dni: { [Op.substring]: searchTerms } },
                 {
                     [Op.and]: sequelize.where(
                         sequelize.fn('concat', sequelize.col('usuario.nombre'), ' ', sequelize.col('usuario.apellido')),
@@ -259,20 +347,24 @@ const listarUsuarios = async (req, res) => {
 
         const usuarios = await Usuario.findAll({
             where: filtro,
-            // Agregamos 'avatar' para que el listado pueda mostrar miniaturas
-            attributes: ['id', 'nombre', 'apellido', 'email', 'rol_id', 'curso', 'division', 'telefono', 'activo', 'avatar', 'especialidad_id', 'pendiente'],
+            attributes: [
+                'id', 'nombre', 'apellido', 'dni', 'email', 'rol_id',
+                'curso', 'division', 'telefono', 'activo', 'avatar',
+                'especialidad_id', 'pendiente',
+                'apellido_tutor', 'nombre_tutor', 'telefono_tutor', 'email_tutor'
+            ],
             include: [
                 { model: Rol, attributes: ['nombre'] },
-                { 
-                    model: Escuela, 
-                    as: 'escuelas', 
+                {
+                    model: Escuela,
+                    as: 'escuelas',
                     attributes: ['id', 'nombre_corto', 'nombre_largo'],
                     through: { attributes: [] }
                 }
             ],
             order: [['apellido', 'ASC']]
         });
-        
+
         return res.json(usuarios);
     } catch (error) {
         console.error("Error detallado en listar usuarios:", error);
@@ -287,7 +379,7 @@ const listarUsuarios = async (req, res) => {
  */
 const resetearMensajesSinLeer = async (req, res) => {
     try {
-        const usuarioId = req.usuario.id; // Extraído del token de sesión por el middleware
+        const usuarioId = req.usuario.id;
 
         await Usuario.update(
             { mensajes_sin_leer: 0 },
@@ -339,7 +431,7 @@ const aprobarSolicitud = async (req, res) => {
     try {
         const usuarioLogueado = req.usuario;
         const { id } = req.params;
-        const { password } = req.body; // El docente/admin puede optar por pasar una clave o usar una genérica
+        const { password } = req.body;
 
         // Seguridad: Alumnos jamás pueden aprobar cuentas
         if (Number(usuarioLogueado.rol_id) === 3) {
@@ -349,21 +441,19 @@ const aprobarSolicitud = async (req, res) => {
         const usuario = await Usuario.findByPk(id, {
             include: [{ model: Rol, attributes: ['nombre'] }]
         });
-        
+
         if (!usuario) {
             return res.status(404).json({ mensaje: "La solicitud de usuario especificada no se encuentra en el servidor." });
         }
 
         const passwordTemporal = password && password.trim() !== "" ? password.trim() : 'Gepres1234*';
 
-        // Se quita el estado pendiente, se activa el acceso, y se setea la contraseña temporal
         usuario.pendiente = false;
         usuario.activo = true;
         usuario.password_hash = passwordTemporal;
 
         await usuario.save();
 
-        // Disparamos el envío de correo de bienvenida al usuario aprobado
         const nombreRol = usuario.rol ? usuario.rol.nombre : (Number(usuario.rol_id) === 2 ? 'Docente' : 'Alumno');
         const resultadoEmail = await enviarCorreoAprobacion(
             usuario.email,
@@ -373,10 +463,8 @@ const aprobarSolicitud = async (req, res) => {
             passwordTemporal
         );
 
-        // Construimos el mensaje de retorno según el resultado de la mensajería
         let mensajeFinal = `La cuenta de ${usuario.nombre} ${usuario.apellido} ha sido aprobada y habilitada con éxito.`;
         if (!resultadoEmail.success) {
-            // Agregamos este log para cazar el error crudo en la consola de Debian
             console.error(`[SMTP ERROR] Falla al enviar correo a ${usuario.email}. Detalle del servicio:`, resultadoEmail);
             mensajeFinal += ` (Nota: ${resultadoEmail.mensaje})`;
         } else {
@@ -394,11 +482,10 @@ const aprobarSolicitud = async (req, res) => {
     }
 };
 
-// CORREGIDO: Exportamos explícitamente los nuevos métodos para que la ruta de Express los conecte con seguridad
-module.exports = { 
-    crearUsuario, 
-    listarUsuarios, 
-    actualizarUsuario, 
+module.exports = {
+    crearUsuario,
+    listarUsuarios,
+    actualizarUsuario,
     obtenerUsuarioPorId,
     obtenerListadoProyectosUsuario,
     resetearMensajesSinLeer,
