@@ -4,13 +4,14 @@ const bcrypt = require('bcrypt');
 
 /**
  * usuario.model.js
- * Propósito: Definir la estructura de la entidad de usuarios en la base de datos (con soporte para borrado lógico, hashing de contraseñas y gestión de estados de aprobación/actividad).
+ * Propósito: Definir la estructura de la entidad de usuarios en la base de datos (con soporte para borrado lógico, hashing de contraseñas, datos de contacto de tutores, DNI y gestión de estados de aprobación/actividad).
  * Alimentado por: Sequelize ORM y cargado en el inicio de la app / relaciones del backend.
  * Datos que retorna: Instancia del modelo Sequelize 'usuario'.
  */
 const Usuario = sequelize.define('usuario', {
   nombre: { type: DataTypes.STRING, allowNull: false },
   apellido: { type: DataTypes.STRING, allowNull: false },
+  dni: { type: DataTypes.STRING(20), allowNull: true, unique: true },
   email: { type: DataTypes.STRING, allowNull: false, unique: true },
   password_hash: { type: DataTypes.STRING, allowNull: false },
   rol_id: { type: DataTypes.INTEGER, allowNull: false },
@@ -20,22 +21,29 @@ const Usuario = sequelize.define('usuario', {
     allowNull: true,
     defaultValue: 1 // Asumiendo que el ID 1 será "Ninguna" o "No definida"
   },
-  // campo para la foto de perfil
+  // Campo para la foto de perfil
   avatar: { type: DataTypes.STRING, allowNull: true }, 
 
   curso: { type: DataTypes.STRING },
   division: { type: DataTypes.STRING },
   telefono: { type: DataTypes.STRING },
+
+  // Datos de contacto del tutor (para alumnos)
+  email_tutor: { type: DataTypes.STRING(255), allowNull: true },
+  nombre_tutor: { type: DataTypes.STRING(255), allowNull: true },
+  apellido_tutor: { type: DataTypes.STRING(255), allowNull: true },
+  telefono_tutor: { type: DataTypes.STRING(50), allowNull: true },
+
   activo: { type: DataTypes.BOOLEAN, defaultValue: true },
   
-  // NUEVO CAMPO PARA AUDITAR SOLICITUDES DE CREACIÓN DE CUENTA EN ESPERA DE APROBACIÓN
+  // Campo para auditar solicitudes de creación de cuenta en espera de aprobación
   pendiente: { 
     type: DataTypes.BOOLEAN, 
     allowNull: false, 
     defaultValue: false 
   },
   
-  // NUEVO CAMPO PARA EL CONTADOR DE BURBUJA ESTILO FACEBOOK
+  // Campo para el contador de burbuja estilo Facebook
   mensajes_sin_leer: { 
     type: DataTypes.INTEGER, 
     allowNull: false, 
